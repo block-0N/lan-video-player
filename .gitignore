@@ -1,0 +1,8 @@
+node.exe
+ffmpeg.exe
+ffprobe.exe
+node_modules/
+temp/
+*.log
+.DS_Store
+Thumbs.db

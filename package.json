@@ -1,0 +1,14 @@
+{
+  "name": "lan-video-player",
+  "version": "1.0.0",
+  "description": "支持 H.264 / H.265 视频与 AAC 音频的本地局域网视频播放网站。",
+  "main": "index.js",
+  "scripts": {
+    "test": "echo \"Error: no test specified\" && exit 1",
+    "start": "node server.js"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "type": "commonjs"
+}
