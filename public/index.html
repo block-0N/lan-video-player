@@ -19,9 +19,8 @@
       height: 100vh;
     }
 
-    /* 左侧列表 */
     aside {
-      width: 300px;
+      width: 320px;
       flex-shrink: 0;
       border-right: 1px solid #23262d;
       display: flex;
@@ -39,47 +38,78 @@
       letter-spacing: .5px;
     }
 
-    #list {
-      list-style: none;
-      margin: 0;
-      padding: 8px;
-      overflow-y: auto;
+    #tree {
       flex: 1;
+      overflow-y: auto;
+      padding: 6px 4px;
+      font-size: 14px;
+      user-select: none;
     }
 
-    #list li {
-      padding: 10px 12px;
-      border-radius: 8px;
-      cursor: pointer;
+    /* 树节点 */
+    .node {
       display: flex;
       align-items: center;
-      justify-content: space-between;
-      gap: 8px;
-      font-size: 14px;
-      transition: background .15s;
-    }
-
-    #list li:hover {
-      background: #1a1d24;
-    }
-
-    #list li.active {
-      background: #1d2b3a;
-    }
-
-    #list li .name {
-      overflow: hidden;
-      text-overflow: ellipsis;
+      gap: 6px;
+      padding: 6px 8px;
+      border-radius: 6px;
+      cursor: pointer;
       white-space: nowrap;
     }
 
-    .badge {
+    .node:hover {
+      background: #1a1d24;
+    }
+
+    .node.file.active {
+      background: #1d2b3a;
+    }
+
+    .folder>.node .label {
+      color: #c9d1d9;
+      font-weight: 500;
+    }
+
+    .file .label {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      color: #b8c1cc;
+    }
+
+    .arrow {
+      width: 14px;
       flex-shrink: 0;
-      font-size: 11px;
-      padding: 2px 6px;
+      text-align: center;
+      color: #7c8697;
+      transition: transform .15s;
+      font-size: 10px;
+    }
+
+    .folder.collapsed>.node .arrow {
+      transform: rotate(-90deg);
+    }
+
+    .folder.collapsed>.children {
+      display: none;
+    }
+
+    .icon {
+      flex-shrink: 0;
+      font-size: 13px;
+      opacity: .85;
+    }
+
+    .children {
+      padding-left: 14px;
+    }
+
+    .badge {
+      margin-left: auto;
+      flex-shrink: 0;
+      font-size: 10px;
+      padding: 1px 5px;
       border-radius: 4px;
       font-weight: 600;
-      letter-spacing: .3px;
     }
 
     .badge.h264 {
@@ -97,7 +127,7 @@
       color: #f08b8b;
     }
 
-    /* 右侧播放区 */
+    /* 右侧播放区（不变） */
     main {
       flex: 1;
       display: flex;
@@ -117,7 +147,6 @@
     #player {
       width: 100%;
       height: 100%;
-      max-height: 100%;
       outline: none;
       background: #000;
     }
@@ -147,7 +176,7 @@
       border: 3px solid #333;
       border-top-color: #4f9dff;
       border-radius: 50%;
-      animation: spin 0.9s linear infinite;
+      animation: spin .9s linear infinite;
     }
 
     @keyframes spin {
@@ -160,16 +189,6 @@
       color: #f08b8b;
     }
 
-    #overlay button {
-      background: #2a2f39;
-      color: #e6e6e6;
-      border: 1px solid #3a4150;
-      padding: 8px 16px;
-      border-radius: 6px;
-      cursor: pointer;
-    }
-
-    /* 底部信息 */
     footer {
       border-top: 1px solid #23262d;
       padding: 10px 16px;
@@ -192,7 +211,7 @@
 
   <aside>
     <h1>视频列表</h1>
-    <ul id="list"></ul>
+    <div id="tree"></div>
   </aside>
 
   <main>
@@ -212,7 +231,7 @@
   <script src="/hls.min.js"></script>
   <script>
     (() => {
-      const listEl = document.getElementById('list');
+      const treeEl = document.getElementById('tree');
       const video = document.getElementById('player');
       const overlay = document.getElementById('overlay');
       const spinner = document.getElementById('spinner');
@@ -220,21 +239,18 @@
       const nowPlaying = document.getElementById('now-playing');
       const codecInfo = document.getElementById('codec-info');
 
-      let hls = null;          // 当前 hls.js 实例
-      let pollTimer = null;    // 轮询定时器
-      let currentName = null;  // 当前选中的文件名
+      let hls = null;
+      let pollTimer = null;
+      let currentName = null;
 
       const BADGE_CLASS = { h264: 'h264', hevc: 'hevc' };
 
-      // ---------- 工具 ----------
       function showOverlay(text, isError = false) {
         overlay.classList.add('show');
         overlayText.innerHTML = isError ? `<span class="err">${text}</span>` : text;
         spinner.style.display = isError ? 'none' : 'block';
       }
-      function hideOverlay() {
-        overlay.classList.remove('show');
-      }
+      function hideOverlay() { overlay.classList.remove('show'); }
       function clearPlayer() {
         if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
         if (hls) { hls.destroy(); hls = null; }
@@ -243,85 +259,159 @@
         hideOverlay();
       }
 
-      // ---------- 列表 ----------
+      // ---------- 把扁平列表构建成树 ----------
+      function buildTree(videos) {
+        const root = { name: '', type: 'folder', children: {} };
+
+        for (const v of videos) {
+          const parts = v.name.split('/');
+          let cur = root;
+          // 中间目录
+          for (let i = 0; i < parts.length - 1; i++) {
+            const dir = parts[i];
+            if (!cur.children[dir]) {
+              cur.children[dir] = { name: dir, type: 'folder', children: {} };
+            }
+            cur = cur.children[dir];
+          }
+          // 文件
+          const fileName = parts[parts.length - 1];
+          cur.children[fileName] = {
+            name: fileName,
+            type: 'file',
+            fullName: v.name,
+            codec: v.codec,
+            url: v.url
+          };
+        }
+        return root;
+      }
+
+      // 文件夹在前、文件在后，各自按名称排序
+      function sortedEntries(node) {
+        const entries = Object.values(node.children);
+        entries.sort((a, b) => {
+          if (a.type !== b.type) return a.type === 'folder' ? -1 : 1;
+          return a.name.localeCompare(b.name, 'zh-CN', { numeric: true });
+        });
+        return entries;
+      }
+
+      // ---------- 递归渲染 ----------
+      function renderNode(node, container, depth) {
+        for (const entry of sortedEntries(node)) {
+          if (entry.type === 'folder') {
+            const folderEl = document.createElement('div');
+            folderEl.className = 'folder';
+
+            const row = document.createElement('div');
+            row.className = 'node';
+            row.innerHTML =
+              `<span class="arrow">▼</span>` +
+              `<span class="icon">📁</span>` +
+              `<span class="label"></span>`;
+            row.querySelector('.label').textContent = entry.name;
+            row.title = entry.name;
+
+            const childrenEl = document.createElement('div');
+            childrenEl.className = 'children';
+
+            row.addEventListener('click', (e) => {
+              e.stopPropagation();
+              folderEl.classList.toggle('collapsed');
+            });
+
+            folderEl.appendChild(row);
+            folderEl.appendChild(childrenEl);
+            container.appendChild(folderEl);
+
+            renderNode(entry, childrenEl, depth + 1);
+          } else {
+            const fileEl = document.createElement('div');
+            fileEl.className = 'file';
+
+            const row = document.createElement('div');
+            row.className = 'node file';
+            row.dataset.fullName = entry.fullName;
+
+            const key = entry.codec === 'h264' ? 'h264' : entry.codec === 'hevc' ? 'hevc' : 'other';
+            const badgeClass = BADGE_CLASS[entry.codec] || 'other';
+
+            row.innerHTML =
+              `<span class="arrow"></span>` +
+              `<span class="icon">🎬</span>` +
+              `<span class="label"></span>` +
+              `<span class="badge ${badgeClass}"></span>`;
+            row.querySelector('.label').textContent = entry.name;
+            row.querySelector('.label').title = entry.fullName;
+            row.querySelector('.badge').textContent = entry.codec.toUpperCase();
+
+            row.addEventListener('click', (e) => {
+              e.stopPropagation();
+              selectVideo(entry);
+            });
+
+            fileEl.appendChild(row);
+            container.appendChild(fileEl);
+          }
+        }
+      }
+
+      function markActive(fullName) {
+        treeEl.querySelectorAll('.node.file').forEach(el => {
+          el.classList.toggle('active', el.dataset.fullName === fullName);
+        });
+      }
+
+      // ---------- 加载列表 ----------
       async function loadList() {
         try {
           const res = await fetch('/api/videos');
           if (!res.ok) throw new Error('HTTP ' + res.status);
           const videos = await res.json();
-          renderList(videos);
+          treeEl.innerHTML = '';
+
+          if (!videos.length) {
+            treeEl.innerHTML = '<div style="padding:12px;color:#7c8697">videos/ 目录下没有视频</div>';
+            return;
+          }
+
+          const root = buildTree(videos);
+          renderNode(root, treeEl, 0);
         } catch (e) {
-          listEl.innerHTML = `<li style="color:#f08b8b">加载列表失败：${e.message}</li>`;
+          treeEl.innerHTML = `<div style="padding:12px;color:#f08b8b">加载列表失败：${e.message}</div>`;
         }
       }
 
-      function renderList(videos) {
-        listEl.innerHTML = '';
-        if (!videos.length) {
-          listEl.innerHTML = '<li style="color:#7c8697">videos/ 目录下没有视频</li>';
-          return;
-        }
-        videos.forEach(v => {
-          const li = document.createElement('li');
-          li.dataset.name = v.name;
-
-          const name = document.createElement('span');
-          name.className = 'name';
-          name.textContent = v.name;
-          name.title = v.name;
-
-          const badge = document.createElement('span');
-          const key = v.codec === 'h264' ? 'h264' : v.codec === 'hevc' ? 'hevc' : 'other';
-          badge.className = 'badge ' + (BADGE_CLASS[v.codec] || 'other');
-          badge.textContent = v.codec.toUpperCase();
-
-          li.appendChild(name);
-          li.appendChild(badge);
-          li.addEventListener('click', () => selectVideo(v));
-          listEl.appendChild(li);
-        });
-      }
-
-      function markActive(name) {
-        [...listEl.children].forEach(li => {
-          li.classList.toggle('active', li.dataset.name === name);
-        });
-      }
-
-      // ---------- 播放核心 ----------
+      // ---------- 播放逻辑（保持原样） ----------
       async function selectVideo(v) {
-        if (currentName === v.name && (hls || video.src)) return;
-        currentName = v.name;
-        markActive(v.name);
-        nowPlaying.textContent = v.name;
+        if (currentName === v.fullName) return;
+        currentName = v.fullName;
+        markActive(v.fullName);
+        nowPlaying.textContent = v.fullName;
         codecInfo.textContent = `视频编码：${v.codec.toUpperCase()}`;
         clearPlayer();
 
         if (v.codec === 'h264') {
-          // 直接原生播放，支持 Range
           video.src = v.url;
           video.play().catch(() => { });
           return;
         }
 
-        // 非 H.264：触发转码 → 轮询状态 → HLS 播放
         if (!window.Hls) {
           showOverlay('当前页面未加载 hls.js，无法播放该编码', true);
           return;
         }
 
         showOverlay('正在转码，请稍候…（首次播放需要一些时间）');
-
-        // 触发转码（后端返回 202，忽略响应体）
         fetch(v.url).catch(() => { });
 
-        // 轮询状态
         pollTimer = setInterval(async () => {
           try {
-            const res = await fetch('/api/status/' + encodeURIComponent(v.name));
+            const res = await fetch('/api/status/' + encodeURIComponent(v.fullName));
             const data = await res.json();
 
-            if (currentName !== v.name) { // 用户已切换到别的视频
+            if (currentName !== v.fullName) {
               clearInterval(pollTimer); pollTimer = null;
               return;
             }
@@ -333,10 +423,7 @@
               clearInterval(pollTimer); pollTimer = null;
               showOverlay('转码失败，请检查源文件或 ffmpeg 配置', true);
             }
-            // not_started / pending → 继续等
-          } catch (e) {
-            // 网络抖动不中断轮询
-          }
+          } catch (e) { }
         }, 1000);
       }
 
@@ -374,7 +461,6 @@
             }
           });
         } else if (video.canPlayType('application/vnd.apple.mpegurl')) {
-          // Safari 原生 HLS
           video.src = m3u8Url;
           video.play().catch(() => { });
         } else {
@@ -382,9 +468,7 @@
         }
       }
 
-      // ---------- 初始化 ----------
       video.addEventListener('error', () => {
-        // 原生播放出错（比如 H.264 文件实际有问题）
         if (currentName) showOverlay('视频播放出错，文件可能损坏或编码异常', true);
       });
 
