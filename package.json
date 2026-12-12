@@ -2,10 +2,11 @@
   "name": "lan-video-player",
   "version": "1.0.0",
   "description": "支持 H.264 / H.265 视频与 AAC 音频的本地局域网视频播放网站。",
-  "main": "index.js",
+  "main": "bundle.js",
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1",
-    "start": "node server.js"
+    "build": "esbuild server.js --bundle --platform=node --outfile=bundle.js",
+    "start": "node bundle.js",
+    "package:win": "easy-inno build"
   },
   "keywords": [],
   "author": "",
@@ -15,6 +16,35 @@
     "express": "^5.3.0"
   },
   "devDependencies": {
+    "easy-inno": "^0.3.0",
     "esbuild": "^0.28.2"
+  },
+  "easyInno": {
+    "entry": "bundle.js",
+    "applicationType": "console",
+    "build": {
+      "command": "npm run build",
+      "include": [
+        "bundle.js",
+        "node.exe",
+        "ffmpeg.exe",
+        "ffprobe.exe",
+        "public/**/*",
+        "config.json"
+      ],
+      "exclude": [
+        "server.js",
+        "temp/**/*",
+        "videos/**/*"
+      ]
+    },
+    "installer": {
+      "outputDirectory": "release",
+      "installMode": "perMachine",
+      "appId": "com.yourname.lan-video-player",
+      "startMenuShortcut": true,
+      "desktopShortcut": true,
+      "launchAfterInstall": false
+    }
   }
 }

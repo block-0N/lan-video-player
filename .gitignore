@@ -7,3 +7,7 @@ temp/
 .DS_Store
 Thumbs.db
 videos/
+
+# easy-inno
+.easy-inno/
+release/

@@ -46,7 +46,6 @@
       user-select: none;
     }
 
-    /* 树节点 */
     .node {
       display: flex;
       align-items: center;
@@ -127,7 +126,6 @@
       color: #f08b8b;
     }
 
-    /* 右侧播放区（不变） */
     main {
       flex: 1;
       display: flex;
@@ -240,10 +238,21 @@
       const codecInfo = document.getElementById('codec-info');
 
       let hls = null;
-      let pollTimer = null;
+      let pollTimer = null;    // 起播前的状态轮询
+      let watchTimer = null;   // 播放中的转码进度刷新
       let currentName = null;
 
       const BADGE_CLASS = { h264: 'h264', hevc: 'hevc' };
+
+      // ---------- 工具 ----------
+      function formatTime(sec) {
+        const h = Math.floor(sec / 3600);
+        const m = Math.floor((sec % 3600) / 60);
+        const s = Math.floor(sec % 60);
+        return h > 0
+          ? `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`
+          : `${m}:${String(s).padStart(2, '0')}`;
+      }
 
       function showOverlay(text, isError = false) {
         overlay.classList.add('show');
@@ -251,22 +260,22 @@
         spinner.style.display = isError ? 'none' : 'block';
       }
       function hideOverlay() { overlay.classList.remove('show'); }
+
       function clearPlayer() {
         if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+        if (watchTimer) { clearInterval(watchTimer); watchTimer = null; }
         if (hls) { hls.destroy(); hls = null; }
         video.removeAttribute('src');
         video.load();
         hideOverlay();
       }
 
-      // ---------- 把扁平列表构建成树 ----------
+      // ---------- 树构建与渲染 ----------
       function buildTree(videos) {
         const root = { name: '', type: 'folder', children: {} };
-
         for (const v of videos) {
           const parts = v.name.split('/');
           let cur = root;
-          // 中间目录
           for (let i = 0; i < parts.length - 1; i++) {
             const dir = parts[i];
             if (!cur.children[dir]) {
@@ -274,7 +283,6 @@
             }
             cur = cur.children[dir];
           }
-          // 文件
           const fileName = parts[parts.length - 1];
           cur.children[fileName] = {
             name: fileName,
@@ -287,7 +295,6 @@
         return root;
       }
 
-      // 文件夹在前、文件在后，各自按名称排序
       function sortedEntries(node) {
         const entries = Object.values(node.children);
         entries.sort((a, b) => {
@@ -297,7 +304,6 @@
         return entries;
       }
 
-      // ---------- 递归渲染 ----------
       function renderNode(node, container, depth) {
         for (const entry of sortedEntries(node)) {
           if (entry.type === 'folder') {
@@ -363,8 +369,8 @@
         });
       }
 
-      // ---------- 加载列表 ----------
       async function loadList() {
+        treeEl.innerHTML = '<div style="padding:12px;color:#7c8697">正在扫描视频目录…</div>';
         try {
           const res = await fetch('/api/videos');
           if (!res.ok) throw new Error('HTTP ' + res.status);
@@ -383,13 +389,14 @@
         }
       }
 
-      // ---------- 播放逻辑（保持原样） ----------
+      // ---------- 播放 ----------
       async function selectVideo(v) {
         if (currentName === v.fullName) return;
         currentName = v.fullName;
         markActive(v.fullName);
         nowPlaying.textContent = v.fullName;
         codecInfo.textContent = `视频编码：${v.codec.toUpperCase()}`;
+        codecInfo.dataset.durationSet = '';
         clearPlayer();
 
         if (v.codec === 'h264') {
@@ -403,7 +410,7 @@
           return;
         }
 
-        showOverlay('正在转码，请稍候…（首次播放需要一些时间）');
+        showOverlay('正在启动转码，请稍候…');
         fetch(v.url).catch(() => { });
 
         pollTimer = setInterval(async () => {
@@ -416,15 +423,62 @@
               return;
             }
 
-            if (data.status === 'ready') {
+            // 边转边播：playing 表示已经有 m3u8 可以起播；done 表示已完整转完
+            if (data.status === 'playing' || data.status === 'done') {
               clearInterval(pollTimer); pollTimer = null;
+
+              const durStr = data.duration > 0 ? ` · 原时长 ${formatTime(data.duration)}` : '';
+              if (data.status === 'done') {
+                codecInfo.textContent = `视频编码：${v.codec.toUpperCase()}${durStr}`;
+              } else {
+                codecInfo.textContent = `视频编码：${v.codec.toUpperCase()}${durStr} · 转码中 ${data.progress || 0}%`;
+              }
+
               startHls(data.url);
-            } else if (data.status === 'error') {
+
+              if (data.status === 'playing') {
+                watchProgress(v.fullName, v.codec);
+              }
+              return;
+            }
+
+            if (data.status === 'error') {
               clearInterval(pollTimer); pollTimer = null;
               showOverlay('转码失败，请检查源文件或 ffmpeg 配置', true);
+              return;
+            }
+
+            if (data.status === 'pending') {
+              const p = data.progress || 0;
+              const durStr = data.duration > 0 ? `，原视频 ${formatTime(data.duration)}` : '';
+              showOverlay(`正在转码 ${p}%${durStr}`);
             }
           } catch (e) { }
         }, 1000);
+      }
+
+      // 播放中刷新 footer 的转码进度
+      function watchProgress(name, codec) {
+        if (watchTimer) clearInterval(watchTimer);
+        watchTimer = setInterval(async () => {
+          try {
+            const res = await fetch('/api/status/' + encodeURIComponent(name));
+            const data = await res.json();
+
+            if (currentName !== name) {
+              clearInterval(watchTimer); watchTimer = null;
+              return;
+            }
+
+            const durStr = data.duration > 0 ? ` · 原时长 ${formatTime(data.duration)}` : '';
+            if (data.status === 'done') {
+              codecInfo.textContent = `视频编码：${codec.toUpperCase()}${durStr}`;
+              clearInterval(watchTimer); watchTimer = null;
+            } else if (data.status === 'playing' || data.status === 'pending') {
+              codecInfo.textContent = `视频编码：${codec.toUpperCase()}${durStr} · 转码中 ${data.progress || 0}%`;
+            }
+          } catch (e) { }
+        }, 2000);
       }
 
       function startHls(m3u8Url) {

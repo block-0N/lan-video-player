@@ -24785,20 +24785,30 @@ var require_express2 = __commonJS({
 var express = require_express2();
 var fs = require("fs");
 var path = require("path");
+var os = require("os");
 var { execFile, spawn } = require("child_process");
 var app = express();
 var ROOT = __dirname;
-var CONFIG_PATH = path.join(__dirname, "config.json");
+var DATA_DIR = path.join(os.homedir(), "Documents", "lan-video-player");
+if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
+var CONFIG_PATH = path.join(DATA_DIR, "config.json");
+var LEGACY_CONFIG = path.join(__dirname, "config.json");
 var config = { port: 3e3, videoDir: "videos" };
 try {
-  const raw = fs.readFileSync(CONFIG_PATH, "utf-8");
-  config = { ...config, ...JSON.parse(raw) };
+  let raw = null;
+  if (fs.existsSync(CONFIG_PATH)) {
+    raw = fs.readFileSync(CONFIG_PATH, "utf-8");
+  } else if (fs.existsSync(LEGACY_CONFIG)) {
+    raw = fs.readFileSync(LEGACY_CONFIG, "utf-8");
+    fs.writeFileSync(CONFIG_PATH, raw, "utf-8");
+  }
+  if (raw) config = { ...config, ...JSON.parse(raw) };
 } catch (e) {
-  console.warn("\u672A\u627E\u5230\u6216\u65E0\u6CD5\u89E3\u6790 config.json\uFF0C\u4F7F\u7528\u9ED8\u8BA4\u914D\u7F6E");
+  console.warn("\u8BFB\u53D6 config.json \u5931\u8D25\uFF0C\u4F7F\u7528\u9ED8\u8BA4\u914D\u7F6E:", e.message);
 }
 var PORT = config.port || 3e3;
-var VIDEO_DIR = path.resolve(__dirname, config.videoDir || "videos");
-var TEMP_DIR = path.join(ROOT, "temp");
+var VIDEO_DIR = path.isAbsolute(config.videoDir) ? config.videoDir : path.join(DATA_DIR, config.videoDir || "videos");
+var TEMP_DIR = path.join(DATA_DIR, "temp");
 var FFMPEG = path.join(ROOT, "ffmpeg.exe");
 var FFPROBE = path.join(ROOT, "ffprobe.exe");
 if (!fs.existsSync(VIDEO_DIR)) fs.mkdirSync(VIDEO_DIR, { recursive: true });
@@ -24810,15 +24820,32 @@ if (!fs.existsSync(FFMPEG) || !fs.existsSync(FFPROBE)) {
 app.use(express.static(path.join(ROOT, "public")));
 app.use("/temp", (req, res, next) => {
   const ext = path.extname(req.path).toLowerCase();
-  if (ext === ".m3u8") {
-    res.type("application/vnd.apple.mpegurl");
-  } else if (ext === ".ts") {
-    res.type("video/mp2t");
-  }
+  if (ext === ".m3u8") res.type("application/vnd.apple.mpegurl");
+  else if (ext === ".ts") res.type("video/mp2t");
   next();
 }, express.static(TEMP_DIR));
-var codecCache = /* @__PURE__ */ new Map();
+var CODEC_CACHE_PATH = path.join(DATA_DIR, "codec-cache.json");
+var codecCache = {};
+try {
+  if (fs.existsSync(CODEC_CACHE_PATH)) {
+    codecCache = JSON.parse(fs.readFileSync(CODEC_CACHE_PATH, "utf-8"));
+  }
+} catch (e) {
+  console.warn("\u8BFB\u53D6\u7F16\u7801\u7F13\u5B58\u5931\u8D25:", e.message);
+}
+var codecCacheTimer = null;
+function scheduleSaveCodecCache() {
+  if (codecCacheTimer) clearTimeout(codecCacheTimer);
+  codecCacheTimer = setTimeout(() => {
+    try {
+      fs.writeFileSync(CODEC_CACHE_PATH, JSON.stringify(codecCache), "utf-8");
+    } catch (e) {
+      console.warn("\u5199\u5165\u7F16\u7801\u7F13\u5B58\u5931\u8D25:", e.message);
+    }
+  }, 1e3);
+}
 var transcodeState = /* @__PURE__ */ new Map();
+var transcodeProgress = /* @__PURE__ */ new Map();
 var VIDEO_EXT = /\.(mp4|mkv|mov|webm)$/i;
 function safeJoin(base, name) {
   if (!name) return null;
@@ -24833,6 +24860,7 @@ function walkDir(dir, baseDir = dir) {
   try {
     entries = fs.readdirSync(dir, { withFileTypes: true });
   } catch (e) {
+    console.error(`[walkDir] \u8BFB\u53D6\u5931\u8D25: ${dir}`, e.message);
     return result;
   }
   for (const entry of entries) {
@@ -24846,33 +24874,79 @@ function walkDir(dir, baseDir = dir) {
   }
   return result;
 }
-function probeCodec(filePath) {
+function probeMedia(filePath) {
   return new Promise((resolve) => {
-    execFile(
-      FFPROBE,
-      [
-        "-v",
-        "error",
-        "-select_streams",
-        "v:0",
-        "-show_entries",
-        "stream=codec_name",
-        "-of",
-        "default=noprint_wrappers=1:nokey=1",
-        filePath
-      ],
-      { timeout: 1e4, windowsHide: true },
-      (err, stdout) => {
-        if (err) return resolve("unknown");
-        resolve(stdout.trim().toLowerCase() || "unknown");
+    execFile(FFPROBE, [
+      "-v",
+      "error",
+      "-show_entries",
+      "stream=codec_name:format=duration",
+      "-of",
+      "json",
+      filePath
+    ], { timeout: 1e4, windowsHide: true }, (err, stdout) => {
+      if (err) return resolve({ codec: "unknown", duration: 0 });
+      try {
+        const data = JSON.parse(stdout);
+        const codec = (data.streams && data.streams[0] && data.streams[0].codec_name || "unknown").toLowerCase();
+        const duration = parseFloat(data.format && data.format.duration) || 0;
+        resolve({ codec, duration });
+      } catch {
+        resolve({ codec: "unknown", duration: 0 });
       }
-    );
+    });
   });
+}
+async function getCodecCached(name, filePath) {
+  let stat;
+  try {
+    stat = fs.statSync(filePath);
+  } catch {
+    return { codec: "unknown", duration: 0 };
+  }
+  const cached = codecCache[name];
+  if (cached && cached.mtime === stat.mtimeMs && cached.size === stat.size) {
+    return { codec: cached.codec, duration: cached.duration || 0 };
+  }
+  const { codec, duration } = await probeMedia(filePath);
+  codecCache[name] = { codec, duration, mtime: stat.mtimeMs, size: stat.size };
+  scheduleSaveCodecCache();
+  return { codec, duration };
+}
+async function mapWithConcurrency(items, limit, fn) {
+  const results = new Array(items.length);
+  let next = 0;
+  const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (true) {
+      const i = next++;
+      if (i >= items.length) return;
+      results[i] = await fn(items[i], i);
+    }
+  });
+  await Promise.all(workers);
+  return results;
+}
+function isTranscodeReady(name) {
+  const tempPath = safeJoin(TEMP_DIR, name);
+  if (!tempPath) return false;
+  return fs.existsSync(path.join(tempPath, "index.m3u8"));
+}
+function isTranscodeDone(name) {
+  if (transcodeState.get(name) === "done") return true;
+  const tempPath = safeJoin(TEMP_DIR, name);
+  if (!tempPath) return false;
+  const m3u8 = path.join(tempPath, "index.m3u8");
+  if (!fs.existsSync(m3u8)) return false;
+  try {
+    return fs.readFileSync(m3u8, "utf-8").includes("#EXT-X-ENDLIST");
+  } catch {
+    return false;
+  }
 }
 function getTranscodeState(name, codec) {
   if (codec === "h264") return "direct";
-  const m3u8 = path.join(TEMP_DIR, name, "index.m3u8");
-  if (fs.existsSync(m3u8)) return "ready";
+  if (isTranscodeDone(name)) return "done";
+  if (isTranscodeReady(name)) return "playing";
   return transcodeState.get(name) || "not_started";
 }
 function streamFile(req, res, filePath) {
@@ -24904,30 +24978,46 @@ function streamFile(req, res, filePath) {
   }
 }
 function buildVideoArgs() {
-  return ["-c:v", "libx264", "-preset", "ultrafast", "-crf", "23"];
+  return [
+    "-c:v",
+    "libx264",
+    "-preset",
+    "ultrafast",
+    "-crf",
+    "28",
+    "-tune",
+    "zerolatency",
+    "-threads",
+    "0"
+  ];
 }
-function startTranscode(name, filePath) {
+function startTranscode(name, filePath, totalDuration) {
   const outDir = safeJoin(TEMP_DIR, name);
   if (!outDir) {
-    console.error(`[\u8F6C\u7801\u9519\u8BEF] \u975E\u6CD5\u8DEF\u5F84: ${name}`);
     transcodeState.set(name, "error");
     return;
   }
   if (!fs.existsSync(outDir)) fs.mkdirSync(outDir, { recursive: true });
+  for (const f of fs.readdirSync(outDir)) {
+    try {
+      fs.unlinkSync(path.join(outDir, f));
+    } catch {
+    }
+  }
   const m3u8 = path.join(outDir, "index.m3u8");
   const segPattern = path.join(outDir, "seg_%03d.ts");
   transcodeState.set(name, "pending");
-  console.log(`[\u8F6C\u7801\u5F00\u59CB] ${name}`);
+  transcodeProgress.set(name, 0);
+  console.log(`[\u8F6C\u7801\u5F00\u59CB] ${name} (\u65F6\u957F ${totalDuration.toFixed(1)}s)`);
   const args = [
     "-y",
-    "-hwaccel",
-    "auto",
+    "-fflags",
+    "+genpts",
     "-i",
     filePath,
     ...buildVideoArgs(),
     "-pix_fmt",
     "yuv420p",
-    // 强制关键帧与 HLS 分片对齐
     "-force_key_frames",
     "expr:gte(t,n_forced*2)",
     "-sc_threshold",
@@ -24936,7 +25026,6 @@ function startTranscode(name, filePath) {
     "48",
     "-keyint_min",
     "48",
-    // 音频时间戳归零，避免 hls.js bufferAppend 卡住
     "-avoid_negative_ts",
     "make_zero",
     "-c:a",
@@ -24945,6 +25034,8 @@ function startTranscode(name, filePath) {
     "aac_low",
     "-b:a",
     "128k",
+    "-ar",
+    "44100",
     "-f",
     "hls",
     "-hls_time",
@@ -24958,7 +25049,17 @@ function startTranscode(name, filePath) {
     m3u8
   ];
   const ff = spawn(FFMPEG, args, { windowsHide: true });
-  ff.stderr.on("data", () => {
+  ff.stderr.on("data", (d) => {
+    const text = d.toString();
+    if (text.includes("time=") || text.includes("Error") || text.includes("error")) {
+      process.stdout.write(text);
+    }
+    const m = text.match(/time=(\d+):(\d+):(\d+\.\d+)/);
+    if (m && totalDuration > 0) {
+      const sec = +m[1] * 3600 + +m[2] * 60 + parseFloat(m[3]);
+      const pct = Math.min(99, Math.round(sec / totalDuration * 100));
+      transcodeProgress.set(name, pct);
+    }
   });
   ff.on("error", (err) => {
     console.error(`[\u8F6C\u7801\u9519\u8BEF] ${name}:`, err.message);
@@ -24968,6 +25069,7 @@ function startTranscode(name, filePath) {
     if (code === 0 && fs.existsSync(m3u8)) {
       console.log(`[\u8F6C\u7801\u5B8C\u6210] ${name}`);
       transcodeState.set(name, "done");
+      transcodeProgress.set(name, 100);
     } else {
       console.error(`[\u8F6C\u7801\u5931\u8D25] ${name}, \u9000\u51FA\u7801 ${code}`);
       transcodeState.set(name, "error");
@@ -24977,20 +25079,15 @@ function startTranscode(name, filePath) {
 app.get("/api/videos", async (req, res) => {
   try {
     const files = walkDir(VIDEO_DIR);
-    const videos = [];
-    for (const name of files) {
-      let codec = codecCache.get(name);
-      if (!codec) {
-        codec = await probeCodec(path.join(VIDEO_DIR, name));
-        codecCache.set(name, codec);
-      }
-      videos.push({
+    const videos = await mapWithConcurrency(files, 8, async (name) => {
+      const { codec } = await getCodecCached(name, path.join(VIDEO_DIR, name));
+      return {
         name,
         codec,
         status: getTranscodeState(name, codec),
         url: `/api/video/${encodeURIComponent(name)}`
-      });
-    }
+      };
+    });
     res.json(videos);
   } catch (e) {
     res.status(500).json({ error: e.message });
@@ -25000,20 +25097,13 @@ app.get("/api/video/:name", async (req, res) => {
   const name = decodeURIComponent(req.params.name);
   const filePath = safeJoin(VIDEO_DIR, name);
   if (!filePath || !fs.existsSync(filePath)) return res.status(404).send("\u89C6\u9891\u4E0D\u5B58\u5728");
-  let codec = codecCache.get(name);
-  if (!codec) {
-    codec = await probeCodec(filePath);
-    codecCache.set(name, codec);
-  }
+  const { codec, duration } = await getCodecCached(name, filePath);
   if (codec === "h264") {
     return streamFile(req, res, filePath);
   }
-  const tempPath = safeJoin(TEMP_DIR, name);
-  if (!tempPath) return res.status(400).send("\u975E\u6CD5\u8DEF\u5F84");
-  const m3u8 = path.join(tempPath, "index.m3u8");
-  if (!fs.existsSync(m3u8)) {
+  if (!isTranscodeReady(name)) {
     const s = transcodeState.get(name);
-    if (s !== "pending") startTranscode(name, filePath);
+    if (s !== "pending") startTranscode(name, filePath, duration);
   }
   res.status(202).json({ status: "transcoding", name });
 });
@@ -25021,19 +25111,25 @@ app.get("/api/status/:name", (req, res) => {
   const name = decodeURIComponent(req.params.name);
   const tempPath = safeJoin(TEMP_DIR, name);
   if (!tempPath) return res.status(400).json({ status: "error" });
-  const m3u8 = path.join(tempPath, "index.m3u8");
-  if (fs.existsSync(m3u8)) {
+  const cached = codecCache[name];
+  const duration = cached ? cached.duration || 0 : 0;
+  const progress = transcodeProgress.get(name) || 0;
+  const done = isTranscodeDone(name);
+  if (isTranscodeReady(name)) {
     return res.json({
-      status: "ready",
-      url: `/temp/${encodeURIComponent(name)}/index.m3u8`
+      status: done ? "done" : "playing",
+      url: `/temp/${encodeURIComponent(name)}/index.m3u8`,
+      duration,
+      progress: done ? 100 : progress
     });
   }
   const s = transcodeState.get(name) || "not_started";
-  res.json({ status: s });
+  res.json({ status: s, progress, duration });
 });
 app.listen(PORT, "0.0.0.0", () => {
   console.log(`\u670D\u52A1\u5DF2\u542F\u52A8: http://localhost:${PORT}`);
   console.log(`\u89C6\u9891\u76EE\u5F55: ${VIDEO_DIR}`);
+  console.log(`\u914D\u7F6E\u6587\u4EF6: ${CONFIG_PATH}`);
   console.log(`\u5C40\u57DF\u7F51\u8BBF\u95EE: http://<\u672C\u673AIP>:${PORT}`);
 });
 /*! Bundled license information:
