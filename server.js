@@ -1,13 +1,17 @@
-const express = require('express');
-const fs = require('fs');
-const path = require('path');
-const { execFile, spawn } = require('child_process');
+const CONFIG_PATH = path.join(__dirname, 'config.json');
 
-const app = express();
-const PORT = 3000;
-const ROOT = __dirname;
-const VIDEO_DIR = path.join(ROOT, 'videos');
-const TEMP_DIR = path.join(ROOT, 'temp');
+let config = { port: 3000, videoDir: 'videos' };
+try {
+  const raw = fs.readFileSync(CONFIG_PATH, 'utf-8');
+  config = { ...config, ...JSON.parse(raw) };
+} catch (e) {
+  console.warn('未找到或无法解析 config.json，使用默认配置');
+}
+
+const PORT = config.port || 3000;
+// 相对路径基于项目根目录解析，绝对路径直接使用
+const VIDEO_DIR = path.resolve(__dirname, config.videoDir || 'videos');
+const TEMP_DIR = path.join(__dirname, 'temp');
 const FFMPEG = path.join(ROOT, 'ffmpeg.exe');
 const FFPROBE = path.join(ROOT, 'ffprobe.exe');
 
