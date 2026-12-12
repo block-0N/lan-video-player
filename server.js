@@ -1,3 +1,11 @@
+const express = require('express');
+const fs = require('fs');
+const path = require('path');
+const { execFile, spawn } = require('child_process');
+
+const app = express();
+const ROOT = __dirname;
+
 const CONFIG_PATH = path.join(__dirname, 'config.json');
 
 let config = { port: 3000, videoDir: 'videos' };
@@ -11,7 +19,7 @@ try {
 const PORT = config.port || 3000;
 // 相对路径基于项目根目录解析，绝对路径直接使用
 const VIDEO_DIR = path.resolve(__dirname, config.videoDir || 'videos');
-const TEMP_DIR = path.join(__dirname, 'temp');
+const TEMP_DIR = path.join(ROOT, 'temp');
 const FFMPEG = path.join(ROOT, 'ffmpeg.exe');
 const FFPROBE = path.join(ROOT, 'ffprobe.exe');
 
@@ -36,14 +44,44 @@ app.use('/temp', (req, res, next) => {
   next();
 }, express.static(TEMP_DIR));
 
-// 缓存：文件名 -> 编码（h264 / hevc / ...）
+// 缓存：相对路径 -> 编码（h264 / hevc / ...）
 const codecCache = new Map();
-// 转码状态：文件名 -> 'pending' | 'done' | 'error'
+// 转码状态：相对路径 -> 'pending' | 'done' | 'error'
 const transcodeState = new Map();
 
 const VIDEO_EXT = /\.(mp4|mkv|mov|webm)$/i;
 
 // ---------- 工具函数 ----------
+
+// 安全拼接：确保解析后的路径仍在 base 目录内
+function safeJoin(base, name) {
+  if (!name) return null;
+  const full = path.resolve(base, name);
+  const rel = path.relative(base, full);
+  if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) return null;
+  return full;
+}
+
+// 递归扫描视频目录，返回相对路径（统一用 / 分隔）
+function walkDir(dir, baseDir = dir) {
+  const result = [];
+  let entries;
+  try {
+    entries = fs.readdirSync(dir, { withFileTypes: true });
+  } catch (e) {
+    return result;
+  }
+  for (const entry of entries) {
+    const fullPath = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      result.push(...walkDir(fullPath, baseDir));
+    } else if (entry.isFile() && VIDEO_EXT.test(entry.name)) {
+      const rel = path.relative(baseDir, fullPath).split(path.sep).join('/');
+      result.push(rel);
+    }
+  }
+  return result;
+}
 
 function probeCodec(filePath) {
   return new Promise((resolve) => {
@@ -102,43 +140,35 @@ function streamFile(req, res, filePath) {
     fs.createReadStream(filePath).pipe(res);
   }
 }
-// ---------- 硬件编码器检测与参数构建 ----------
 
-let HW_ENCODER = null;
+// ---------- 编码参数 ----------
 
-// function detectHwEncoder() {
-//   return new Promise((resolve) => {
-//     execFile(FFMPEG, ['-hide_banner', '-encoders'], { windowsHide: true }, (err, stdout) => {
-//       if (err) return resolve('libx264');
-//       const s = (stdout || '').toLowerCase();
-//       if (s.includes('h264_nvenc')) return resolve('h264_nvenc');
-//       if (s.includes('h264_qsv')) return resolve('h264_qsv');
-//       if (s.includes('h264_amf')) return resolve('h264_amf');
-//       resolve('libx264');
-//     });
-//   });
-// }
-
-function buildVideoArgs(encoder) {
+function buildVideoArgs() {
+  // 强制软编码，保证稳定性
   return ['-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '23'];
 }
+
 // 启动 H.265 -> HLS(H.264+AAC) 转码
 function startTranscode(name, filePath) {
-  const outDir = path.join(TEMP_DIR, name);
+  const outDir = safeJoin(TEMP_DIR, name);
+  if (!outDir) {
+    console.error(`[转码错误] 非法路径: ${name}`);
+    transcodeState.set(name, 'error');
+    return;
+  }
   if (!fs.existsSync(outDir)) fs.mkdirSync(outDir, { recursive: true });
 
   const m3u8 = path.join(outDir, 'index.m3u8');
   const segPattern = path.join(outDir, 'seg_%03d.ts');
-  const encoder = HW_ENCODER || 'libx264';
 
   transcodeState.set(name, 'pending');
-  console.log(`[转码开始] ${name} (编码器: ${encoder})`);
+  console.log(`[转码开始] ${name}`);
 
   const args = [
     '-y',
     '-hwaccel', 'auto',
     '-i', filePath,
-    ...buildVideoArgs(encoder),
+    ...buildVideoArgs(),
     '-pix_fmt', 'yuv420p',
 
     // 强制关键帧与 HLS 分片对齐
@@ -164,10 +194,7 @@ function startTranscode(name, filePath) {
 
   const ff = spawn(FFMPEG, args, { windowsHide: true });
 
-  ff.stderr.on('data', (d) => {
-    // 可取消注释以观察 FFmpeg 输出
-    // process.stdout.write(d);
-  });
+  ff.stderr.on('data', () => { });
 
   ff.on('error', (err) => {
     console.error(`[转码错误] ${name}:`, err.message);
@@ -187,10 +214,10 @@ function startTranscode(name, filePath) {
 
 // ---------- 接口 ----------
 
-// 1) 视频列表（含编码与转码状态）
+// 1) 视频列表（含编码与转码状态），支持子目录
 app.get('/api/videos', async (req, res) => {
   try {
-    const files = fs.readdirSync(VIDEO_DIR).filter((f) => VIDEO_EXT.test(f));
+    const files = walkDir(VIDEO_DIR);
     const videos = [];
     for (const name of files) {
       let codec = codecCache.get(name);
@@ -214,8 +241,8 @@ app.get('/api/videos', async (req, res) => {
 // 2) 播放入口：H.264 直接流式；其他触发转码并返回 202
 app.get('/api/video/:name', async (req, res) => {
   const name = decodeURIComponent(req.params.name);
-  const filePath = path.join(VIDEO_DIR, name);
-  if (!fs.existsSync(filePath)) return res.status(404).send('视频不存在');
+  const filePath = safeJoin(VIDEO_DIR, name);
+  if (!filePath || !fs.existsSync(filePath)) return res.status(404).send('视频不存在');
 
   let codec = codecCache.get(name);
   if (!codec) {
@@ -228,7 +255,9 @@ app.get('/api/video/:name', async (req, res) => {
   }
 
   // 非 H.264：确保转码已开始
-  const m3u8 = path.join(TEMP_DIR, name, 'index.m3u8');
+  const tempPath = safeJoin(TEMP_DIR, name);
+  if (!tempPath) return res.status(400).send('非法路径');
+  const m3u8 = path.join(tempPath, 'index.m3u8');
   if (!fs.existsSync(m3u8)) {
     const s = transcodeState.get(name);
     if (s !== 'pending') startTranscode(name, filePath);
@@ -239,7 +268,9 @@ app.get('/api/video/:name', async (req, res) => {
 // 3) 转码状态查询：就绪后返回 HLS 地址
 app.get('/api/status/:name', (req, res) => {
   const name = decodeURIComponent(req.params.name);
-  const m3u8 = path.join(TEMP_DIR, name, 'index.m3u8');
+  const tempPath = safeJoin(TEMP_DIR, name);
+  if (!tempPath) return res.status(400).json({ status: 'error' });
+  const m3u8 = path.join(tempPath, 'index.m3u8');
 
   if (fs.existsSync(m3u8)) {
     return res.json({
@@ -252,10 +283,6 @@ app.get('/api/status/:name', (req, res) => {
 });
 
 // ---------- 启动 ----------
-// detectHwEncoder().then((enc) => {
-//   HW_ENCODER = enc;
-//   console.log(`硬件编码器检测结果: ${enc}`);
-// });
 app.listen(PORT, '0.0.0.0', () => {
   console.log(`服务已启动: http://localhost:${PORT}`);
   console.log(`视频目录: ${VIDEO_DIR}`);
