@@ -1,0 +1,396 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>局域网视频播放器</title>
+  <style>
+    * {
+      box-sizing: border-box;
+    }
+
+    body {
+      margin: 0;
+      font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+      background: #0f1115;
+      color: #e6e6e6;
+      display: flex;
+      height: 100vh;
+    }
+
+    /* 左侧列表 */
+    aside {
+      width: 300px;
+      flex-shrink: 0;
+      border-right: 1px solid #23262d;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+
+    aside h1 {
+      font-size: 15px;
+      font-weight: 600;
+      padding: 16px;
+      margin: 0;
+      border-bottom: 1px solid #23262d;
+      color: #9aa4b2;
+      letter-spacing: .5px;
+    }
+
+    #list {
+      list-style: none;
+      margin: 0;
+      padding: 8px;
+      overflow-y: auto;
+      flex: 1;
+    }
+
+    #list li {
+      padding: 10px 12px;
+      border-radius: 8px;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 14px;
+      transition: background .15s;
+    }
+
+    #list li:hover {
+      background: #1a1d24;
+    }
+
+    #list li.active {
+      background: #1d2b3a;
+    }
+
+    #list li .name {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .badge {
+      flex-shrink: 0;
+      font-size: 11px;
+      padding: 2px 6px;
+      border-radius: 4px;
+      font-weight: 600;
+      letter-spacing: .3px;
+    }
+
+    .badge.h264 {
+      background: #1f3d2b;
+      color: #6ee7a0;
+    }
+
+    .badge.hevc {
+      background: #3d2f1f;
+      color: #f0b96b;
+    }
+
+    .badge.other {
+      background: #3a1f1f;
+      color: #f08b8b;
+    }
+
+    /* 右侧播放区 */
+    main {
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      min-width: 0;
+    }
+
+    #stage {
+      flex: 1;
+      background: #000;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      position: relative;
+    }
+
+    #player {
+      width: 100%;
+      height: 100%;
+      max-height: 100%;
+      outline: none;
+      background: #000;
+    }
+
+    #overlay {
+      position: absolute;
+      inset: 0;
+      display: none;
+      align-items: center;
+      justify-content: center;
+      flex-direction: column;
+      gap: 14px;
+      background: rgba(0, 0, 0, .55);
+      color: #e6e6e6;
+      font-size: 15px;
+      text-align: center;
+      padding: 24px;
+    }
+
+    #overlay.show {
+      display: flex;
+    }
+
+    .spinner {
+      width: 34px;
+      height: 34px;
+      border: 3px solid #333;
+      border-top-color: #4f9dff;
+      border-radius: 50%;
+      animation: spin 0.9s linear infinite;
+    }
+
+    @keyframes spin {
+      to {
+        transform: rotate(360deg);
+      }
+    }
+
+    #overlay .err {
+      color: #f08b8b;
+    }
+
+    #overlay button {
+      background: #2a2f39;
+      color: #e6e6e6;
+      border: 1px solid #3a4150;
+      padding: 8px 16px;
+      border-radius: 6px;
+      cursor: pointer;
+    }
+
+    /* 底部信息 */
+    footer {
+      border-top: 1px solid #23262d;
+      padding: 10px 16px;
+      font-size: 13px;
+      color: #7c8697;
+      display: flex;
+      justify-content: space-between;
+      gap: 12px;
+    }
+
+    footer span {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+  </style>
+</head>
+
+<body>
+
+  <aside>
+    <h1>视频列表</h1>
+    <ul id="list"></ul>
+  </aside>
+
+  <main>
+    <div id="stage">
+      <video id="player" controls playsinline></video>
+      <div id="overlay">
+        <div class="spinner" id="spinner"></div>
+        <div id="overlay-text">准备中…</div>
+      </div>
+    </div>
+    <footer>
+      <span id="now-playing">未选择视频</span>
+      <span id="codec-info"></span>
+    </footer>
+  </main>
+
+  <script src="/hls.min.js"></script>
+  <script>
+    (() => {
+      const listEl = document.getElementById('list');
+      const video = document.getElementById('player');
+      const overlay = document.getElementById('overlay');
+      const spinner = document.getElementById('spinner');
+      const overlayText = document.getElementById('overlay-text');
+      const nowPlaying = document.getElementById('now-playing');
+      const codecInfo = document.getElementById('codec-info');
+
+      let hls = null;          // 当前 hls.js 实例
+      let pollTimer = null;    // 轮询定时器
+      let currentName = null;  // 当前选中的文件名
+
+      const BADGE_CLASS = { h264: 'h264', hevc: 'hevc' };
+
+      // ---------- 工具 ----------
+      function showOverlay(text, isError = false) {
+        overlay.classList.add('show');
+        overlayText.innerHTML = isError ? `<span class="err">${text}</span>` : text;
+        spinner.style.display = isError ? 'none' : 'block';
+      }
+      function hideOverlay() {
+        overlay.classList.remove('show');
+      }
+      function clearPlayer() {
+        if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+        if (hls) { hls.destroy(); hls = null; }
+        video.removeAttribute('src');
+        video.load();
+        hideOverlay();
+      }
+
+      // ---------- 列表 ----------
+      async function loadList() {
+        try {
+          const res = await fetch('/api/videos');
+          if (!res.ok) throw new Error('HTTP ' + res.status);
+          const videos = await res.json();
+          renderList(videos);
+        } catch (e) {
+          listEl.innerHTML = `<li style="color:#f08b8b">加载列表失败：${e.message}</li>`;
+        }
+      }
+
+      function renderList(videos) {
+        listEl.innerHTML = '';
+        if (!videos.length) {
+          listEl.innerHTML = '<li style="color:#7c8697">videos/ 目录下没有视频</li>';
+          return;
+        }
+        videos.forEach(v => {
+          const li = document.createElement('li');
+          li.dataset.name = v.name;
+
+          const name = document.createElement('span');
+          name.className = 'name';
+          name.textContent = v.name;
+          name.title = v.name;
+
+          const badge = document.createElement('span');
+          const key = v.codec === 'h264' ? 'h264' : v.codec === 'hevc' ? 'hevc' : 'other';
+          badge.className = 'badge ' + (BADGE_CLASS[v.codec] || 'other');
+          badge.textContent = v.codec.toUpperCase();
+
+          li.appendChild(name);
+          li.appendChild(badge);
+          li.addEventListener('click', () => selectVideo(v));
+          listEl.appendChild(li);
+        });
+      }
+
+      function markActive(name) {
+        [...listEl.children].forEach(li => {
+          li.classList.toggle('active', li.dataset.name === name);
+        });
+      }
+
+      // ---------- 播放核心 ----------
+      async function selectVideo(v) {
+        if (currentName === v.name && (hls || video.src)) return;
+        currentName = v.name;
+        markActive(v.name);
+        nowPlaying.textContent = v.name;
+        codecInfo.textContent = `视频编码：${v.codec.toUpperCase()}`;
+        clearPlayer();
+
+        if (v.codec === 'h264') {
+          // 直接原生播放，支持 Range
+          video.src = v.url;
+          video.play().catch(() => { });
+          return;
+        }
+
+        // 非 H.264：触发转码 → 轮询状态 → HLS 播放
+        if (!window.Hls) {
+          showOverlay('当前页面未加载 hls.js，无法播放该编码', true);
+          return;
+        }
+
+        showOverlay('正在转码，请稍候…（首次播放需要一些时间）');
+
+        // 触发转码（后端返回 202，忽略响应体）
+        fetch(v.url).catch(() => { });
+
+        // 轮询状态
+        pollTimer = setInterval(async () => {
+          try {
+            const res = await fetch('/api/status/' + encodeURIComponent(v.name));
+            const data = await res.json();
+
+            if (currentName !== v.name) { // 用户已切换到别的视频
+              clearInterval(pollTimer); pollTimer = null;
+              return;
+            }
+
+            if (data.status === 'ready') {
+              clearInterval(pollTimer); pollTimer = null;
+              startHls(data.url);
+            } else if (data.status === 'error') {
+              clearInterval(pollTimer); pollTimer = null;
+              showOverlay('转码失败，请检查源文件或 ffmpeg 配置', true);
+            }
+            // not_started / pending → 继续等
+          } catch (e) {
+            // 网络抖动不中断轮询
+          }
+        }, 1000);
+      }
+
+      function startHls(m3u8Url) {
+        if (hls) { hls.destroy(); hls = null; }
+        hideOverlay();
+
+        if (window.Hls && window.Hls.isSupported()) {
+          hls = new window.Hls({
+            maxBufferLength: 60,
+            maxMaxBufferLength: 120,
+            enableWorker: true,
+            liveSyncDurationCount: 1,
+            lowLatencyMode: false,
+          });
+          hls.loadSource(m3u8Url);
+          hls.attachMedia(video);
+          hls.on(window.Hls.Events.MANIFEST_PARSED, () => {
+            video.play().catch(() => { });
+          });
+          hls.on(window.Hls.Events.ERROR, (_, data) => {
+            if (data.fatal) {
+              switch (data.type) {
+                case window.Hls.ErrorTypes.NETWORK_ERROR:
+                  hls.startLoad();
+                  break;
+                case window.Hls.ErrorTypes.MEDIA_ERROR:
+                  hls.recoverMediaError();
+                  break;
+                default:
+                  showOverlay('HLS 播放失败：' + data.details, true);
+                  hls.destroy();
+                  hls = null;
+              }
+            }
+          });
+        } else if (video.canPlayType('application/vnd.apple.mpegurl')) {
+          // Safari 原生 HLS
+          video.src = m3u8Url;
+          video.play().catch(() => { });
+        } else {
+          showOverlay('当前浏览器不支持 HLS 播放', true);
+        }
+      }
+
+      // ---------- 初始化 ----------
+      video.addEventListener('error', () => {
+        // 原生播放出错（比如 H.264 文件实际有问题）
+        if (currentName) showOverlay('视频播放出错，文件可能损坏或编码异常', true);
+      });
+
+      loadList();
+    })();
+  </script>
+</body>
+
+</html>
