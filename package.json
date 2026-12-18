@@ -5,8 +5,8 @@
   "main": "bundle.js",
   "scripts": {
     "build": "esbuild server.js --bundle --platform=node --outfile=bundle.js",
-    "start": "node bundle.js",
-    "package:win": "easy-inno build"
+    "package:win": "easy-inno build",
+    "package:portable": "node scripts/build-portable.js"
   },
   "keywords": [],
   "author": "",
@@ -41,7 +41,7 @@
     "installer": {
       "outputDirectory": "release",
       "installMode": "perMachine",
-      "appId": "com.yourname.lan-video-player",
+      "appId": "com.block-0N.lan-video-player",
       "startMenuShortcut": true,
       "desktopShortcut": true,
       "launchAfterInstall": false

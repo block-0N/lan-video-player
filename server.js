@@ -8,7 +8,14 @@ const app = express();
 const ROOT = __dirname;
 
 // ---------- 数据目录（用户可写） ----------
-const DATA_DIR = path.join(os.homedir(), 'Documents', 'lan-video-player');
+// ---------- 数据目录：便携模式 vs 安装模式 ----------
+const PORTABLE_MARKER = path.join(__dirname, 'portable.txt');
+const IS_PORTABLE = fs.existsSync(PORTABLE_MARKER);
+
+const DATA_DIR = IS_PORTABLE
+  ? path.join(__dirname, 'data')
+  : path.join(os.homedir(), 'Documents', 'lan-video-player');
+
 if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
 
 // ---------- 配置 ----------
@@ -33,7 +40,9 @@ const PORT = config.port || 3000;
 const VIDEO_DIR = path.isAbsolute(config.videoDir)
   ? config.videoDir
   : path.join(DATA_DIR, config.videoDir || 'videos');
-const TEMP_DIR = path.join(DATA_DIR, 'temp');
+const TEMP_DIR = config.tempDir
+  ? path.resolve(config.tempDir)
+  : path.join(DATA_DIR, 'temp');
 const FFMPEG = path.join(ROOT, 'ffmpeg.exe');
 const FFPROBE = path.join(ROOT, 'ffprobe.exe');
 
@@ -372,6 +381,8 @@ app.get('/api/status/:name', (req, res) => {
 // ---------- 启动 ----------
 app.listen(PORT, '0.0.0.0', () => {
   console.log(`服务已启动: http://localhost:${PORT}`);
+  console.log(`运行模式: ${IS_PORTABLE ? '便携模式（U 盘）' : '安装模式'}`);
+  console.log(`数据目录: ${DATA_DIR}`);
   console.log(`视频目录: ${VIDEO_DIR}`);
   console.log(`配置文件: ${CONFIG_PATH}`);
   console.log(`局域网访问: http://<本机IP>:${PORT}`);

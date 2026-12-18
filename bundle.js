@@ -24789,7 +24789,9 @@ var os = require("os");
 var { execFile, spawn } = require("child_process");
 var app = express();
 var ROOT = __dirname;
-var DATA_DIR = path.join(os.homedir(), "Documents", "lan-video-player");
+var PORTABLE_MARKER = path.join(__dirname, "portable.txt");
+var IS_PORTABLE = fs.existsSync(PORTABLE_MARKER);
+var DATA_DIR = IS_PORTABLE ? path.join(__dirname, "data") : path.join(os.homedir(), "Documents", "lan-video-player");
 if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
 var CONFIG_PATH = path.join(DATA_DIR, "config.json");
 var LEGACY_CONFIG = path.join(__dirname, "config.json");
@@ -24808,7 +24810,7 @@ try {
 }
 var PORT = config.port || 3e3;
 var VIDEO_DIR = path.isAbsolute(config.videoDir) ? config.videoDir : path.join(DATA_DIR, config.videoDir || "videos");
-var TEMP_DIR = path.join(DATA_DIR, "temp");
+var TEMP_DIR = config.tempDir ? path.resolve(config.tempDir) : path.join(DATA_DIR, "temp");
 var FFMPEG = path.join(ROOT, "ffmpeg.exe");
 var FFPROBE = path.join(ROOT, "ffprobe.exe");
 if (!fs.existsSync(VIDEO_DIR)) fs.mkdirSync(VIDEO_DIR, { recursive: true });
@@ -25128,6 +25130,8 @@ app.get("/api/status/:name", (req, res) => {
 });
 app.listen(PORT, "0.0.0.0", () => {
   console.log(`\u670D\u52A1\u5DF2\u542F\u52A8: http://localhost:${PORT}`);
+  console.log(`\u8FD0\u884C\u6A21\u5F0F: ${IS_PORTABLE ? "\u4FBF\u643A\u6A21\u5F0F\uFF08U \u76D8\uFF09" : "\u5B89\u88C5\u6A21\u5F0F"}`);
+  console.log(`\u6570\u636E\u76EE\u5F55: ${DATA_DIR}`);
   console.log(`\u89C6\u9891\u76EE\u5F55: ${VIDEO_DIR}`);
   console.log(`\u914D\u7F6E\u6587\u4EF6: ${CONFIG_PATH}`);
   console.log(`\u5C40\u57DF\u7F51\u8BBF\u95EE: http://<\u672C\u673AIP>:${PORT}`);
